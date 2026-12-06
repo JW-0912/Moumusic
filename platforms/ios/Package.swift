@@ -11,12 +11,17 @@ let package = Package(
     ],
     dependencies: [
         .package(url: "https://github.com/sparkle-project/Sparkle", from: "2.9.5"),
+        // mpv (libmpv) audio engine on iOS, prebuilt XCFrameworks (LGPL).
+        // Pinned to 1.0.0; `from:` lets SPM take a newer 1.x if one appears
+        // (prereleases such as 1.1.0-n9.0.2 are never auto-selected).
+        .package(url: "https://github.com/mpvkit/MPVKit.git", from: "1.0.0"),
     ],
     targets: [
         .target(
             name: "KumoneCore",
             dependencies: [
                 .product(name: "Sparkle", package: "Sparkle", condition: .when(platforms: [.macOS])),
+                .product(name: "MPVKit", package: "MPVKit", condition: .when(platforms: [.iOS])),
             ],
             path: "Sources/Kumone",
             exclude: ["Resources"],

@@ -1,0 +1,40 @@
+# mpv playback engine (iOS)
+
+iOS plays through **mpv (libmpv)** instead of AVPlayer. macOS still uses
+AVPlayer; the two engines are selected with `#if os(iOS)` in
+`Sources/Kumone/Core/Player/PlayerService.swift`.
+
+## Why
+
+AVPlayer seeks a streamed FLAC by estimating byte offsets, so dragging the
+progress bar or tapping a lyric line lands on the wrong audio and the lyrics
+drift. mpv demuxes the stream itself and seeks exactly (`seek … absolute+exact`,
+`hr-seek=yes`), which fixes it.
+
+## Files
+
+- `Sources/Kumone/Core/Player/MPVEngine.swift` — the libmpv wrapper. It
+  keeps an AVPlayer-shaped surface (`play`/`pause`/`volume`/`rate`/`seek`/
+  `currentTime`/`duration`/`timeControlStatus`) so `PlayerService` only
+  branches where the engines genuinely differ. Audio only (`video=no`).
+- `Sources/Kumone/Core/Player/PlayerService.swift` — engine swap, exact
+  seeks in `drainSeek`, quality verification from mpv audio parameters
+  (`MPVAudioParams` → `StreamFacts`) instead of `AVAssetTrack`, Bilibili
+  listen mode hands mpv the raw DASH audio URL (mpv demuxes fragmented MP4
+  natively; the AVPlayer HLS shim is macOS-only now).
+- `Sources/Kumone/Core/Player/MoumusicEqualizer.swift` —
+  `mpvAudioFilters()` renders the user's EQ as mpv `af` filters (native
+  `equalizer` per band + `volume` preamp), re-applied live on any change.
+- `Package.swift` — MPVKit (prebuilt libmpv XCFrameworks, LGPL) as an
+  iOS-only dependency, pinned to 1.0.0. `Package.resolved` is left for SPM
+  to update on the next build.
+
+## Behaviour notes
+
+- Spectrum: mpv has no AVFoundation audio tap, so on iOS the spectrum
+  always uses the existing decorative animation (`markUntappable`).
+- Quality labels, preview detection, lyric realignment and the diagnostic
+  log work the same as before, reading mpv's `audio-*` properties and
+  `duration` instead of an `AVAssetTrack`.
+- Nothing else changed: queue, lyrics, LX sources, Now Playing and the
+  bundle ID are untouched.
