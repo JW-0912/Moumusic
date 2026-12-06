@@ -807,10 +807,11 @@ final class PlayerService: ObservableObject {
 
         if isPlaying { return true }
 #if os(iOS)
-        if !engine.hasItem {
+        let needsResolve = !engine.hasItem
 #else
-        if engine.currentItem == nil {
+        let needsResolve = engine.currentItem == nil
 #endif
+        if needsResolve {
             // Restored session: re-resolve the source.
             startPlaying(track, indexUnchanged: true, preserveTrackQualityOverride: true)
             return true
