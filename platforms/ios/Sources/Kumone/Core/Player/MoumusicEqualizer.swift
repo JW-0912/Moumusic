@@ -4,8 +4,9 @@ import Foundation
 import MediaToolbox
 
 /// Ten-band equalizer migrated from Beans-Music 1.8.1 and adapted to
-/// Moumusic's existing AVPlayer processing tap.  The player remains an
-/// AVPlayer; this object only changes PCM samples after the source has been
+/// Moumusic's existing AVPlayer processing tap. On iOS the player is mpv and
+/// the same settings are applied as mpv `af` filters (see `mpvAudioFilters`);
+/// on macOS this object still changes PCM samples after the source has been
 /// resolved and before AudioSpectrum analyses them.
 enum MoumusicEqualizerPreset: String, CaseIterable, Identifiable, Equatable {
     case flat
@@ -210,6 +211,33 @@ final class MoumusicEqualizer: ObservableObject {
     }
 
     func reset() { applyPreset(.flat) }
+
+#if os(iOS)
+    /// mpv `af` filter chain for the current settings, or nil when nothing
+    /// is applied (an empty `af` means "no filters"). mpv's native
+    /// `equalizer` is a peaking filter like the biquads above; Q=1 is ~1.4
+    /// octaves wide, and the preamp maps directly to mpv's `volume` filter
+    /// in dB.
+    func mpvAudioFilters() -> String? {
+        guard isEnabled else { return nil }
+        var filters: [String] = []
+        if preampGain != 0 {
+            filters.append("volume=\(formatGain(preampGain))dB")
+        }
+        for (index, frequency) in Self.bandFrequencies.enumerated() {
+            let gain = index < bandGains.count ? bandGains[index] : 0
+            guard gain != 0 else { continue }
+            filters.append("equalizer=f=\(Int(frequency)):width_type=o:width=1.4:g=\(formatGain(gain))")
+        }
+        return filters.isEmpty ? nil : filters.joined(separator: ",")
+    }
+
+    private func formatGain(_ value: Double) -> String {
+        // Gains are stored in 0.5 dB steps; print without a trailing ".0".
+        if value == value.rounded() { return String(Int(value)) }
+        return String(format: "%.1f", value)
+    }
+#endif
 
     // MARK: Audio tap hooks
 

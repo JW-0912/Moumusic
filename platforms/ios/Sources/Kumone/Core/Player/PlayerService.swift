@@ -459,18 +459,35 @@ final class PlayerService: ObservableObject {
 
     // MARK: - Engine
 
+    /// iOS plays through mpv (libmpv): AVPlayer seeks a streamed FLAC by
+    /// estimating byte offsets, so a scrub or lyric tap lands on the wrong
+    /// audio and the lyrics drift. mpv demuxes the stream itself and seeks
+    /// exactly. macOS keeps AVPlayer.
+#if os(iOS)
+    private let engine = MPVEngine()
+#else
     private let engine = AVPlayer()
+#endif
 
     /// Live playback position straight from the player, for smooth per-frame
     /// karaoke highlighting (the published `progress` is intentionally coarse).
     var livePlaybackTime: TimeInterval {
+#if os(iOS)
+        engine.currentTime
+#else
         let t = engine.currentTime().seconds
         return t.isFinite ? t : progress
+#endif
     }
     private var timeObserver: Any?
     private var endObserver: NSObjectProtocol?
     private var statusObservation: NSKeyValueObservation?
     private var resolveGeneration = 0
+#if os(iOS)
+    /// The mpv load id of the file currently being played; a load error for
+    /// an older id (superseded by a fast next/previous tap) is ignored.
+    private var currentEngineLoadID = 0
+#endif
     /// Only the newest track may own resolver/lyrics work.  Cancelling the
     /// previous tasks also prevents rapid next/previous taps from keeping
     /// several source requests, AVAsset probes and lyric parsers alive at once.
@@ -519,7 +536,9 @@ final class PlayerService: ObservableObject {
     private var runtimeStarted = false
 
     private init() {
+#if !os(iOS)
         engine.actionAtItemEnd = .pause
+#endif
         sleepTimer.onDeadlineReached = { [weak self] in
             self?.pause()
             // Bilibili videos / lives play through their own player.
@@ -585,47 +604,26 @@ final class PlayerService: ObservableObject {
         }
         #endif
 
+#if os(iOS)
+        // mpv pushes position updates itself; the tick body is shared with AVPlayer below.
+        engine.onTimeUpdate = { [weak self] seconds in
+            MainActor.assumeIsolated { self?.handleTimeTick(seconds) }
+        }
+        engine.onBufferingChange = { [weak self] buffering in
+            MainActor.assumeIsolated { self?.isBuffering = buffering }
+        }
+        engine.onEnded = { [weak self] in
+            MainActor.assumeIsolated { self?.handleItemEnded() }
+        }
+        engine.onLoadError = { [weak self] loadID in
+            MainActor.assumeIsolated { self?.handleEngineLoadError(loadID: loadID) }
+        }
+#else
         timeObserver = engine.addPeriodicTimeObserver(
             forInterval: CMTime(seconds: 0.1, preferredTimescale: 600), queue: .main
         ) { [weak self] time in
             MainActor.assumeIsolated {
-                guard let self else { return }
-                self.sleepTimer.fireIfDue()
-                guard !self.isScrubbing else { return }
-                let seconds = time.seconds
-                guard seconds.isFinite else { return }
-                // While a seek is pending the player still reports the old position: following it
-                // made the lyrics jump back and forth during quick scrubbing / lyric taps.
-                // Only briefly: a slow streamed seek must not freeze the lyrics while the audio keeps playing.
-                if (self.seekInFlight || self.queuedSeekTarget != nil),
-                   Date().timeIntervalSince(self.lastSeekRequestAt) < 0.8 { return }
-
-                // Self-healing: once no fade is running, the audible state must match what the UI says
-                // (an interrupted fade used to leave the song playing after "pause", or silent after play).
-                if Date() > self.fadeDeadline {
-                    if !self.isPlaying, self.engine.timeControlStatus != .paused {
-                        self.engine.pause()
-                        self.engine.volume = 1
-                    } else if self.isPlaying, self.engine.volume < 0.99 {
-                        self.engine.volume = 1
-                    }
-                }
-
-                // Lyrics need this cadence to stay in sync; the cursor itself
-                // only publishes when the line actually changes.
-                self.updateLyricsCursor(at: seconds)
-
-                // The scrubber does not. Publishing the position every tick
-                // re-renders it — and SwiftUI rebuilds the display list for the
-                // whole tree each time — to move the thumb a fraction of a
-                // pixel. Half a second is still smoother than the eye needs.
-                if abs(seconds - self.progress) > 0.45 {
-                    self.progress = seconds
-                    NowPlayingManager.shared.updateElapsed(
-                        seconds,
-                        rate: self.isPlaying ? Double(self.playbackRate) : 0
-                    )
-                }
+                self?.handleTimeTick(time.seconds)
             }
         }
 
@@ -634,10 +632,60 @@ final class PlayerService: ObservableObject {
                 self?.isBuffering = player.timeControlStatus == .waitingToPlayAtSpecifiedRate
             }
         }
+#endif
 
         NowPlayingManager.shared.attach(to: self)
         restoreState()
     }
+
+    /// One playback-position tick, shared by the AVPlayer time observer and the mpv position callback.
+    private func handleTimeTick(_ seconds: TimeInterval) {
+        sleepTimer.fireIfDue()
+        guard !isScrubbing else { return }
+        guard seconds.isFinite else { return }
+        // While a seek is pending the player still reports the old position: following it
+        // made the lyrics jump back and forth during quick scrubbing / lyric taps.
+        // Only briefly: a slow streamed seek must not freeze the lyrics while the audio keeps playing.
+        if (seekInFlight || queuedSeekTarget != nil),
+           Date().timeIntervalSince(lastSeekRequestAt) < 0.8 { return }
+
+        // Self-healing: once no fade is running, the audible state must match what the UI says
+        // (an interrupted fade used to leave the song playing after "pause", or silent after play).
+        if Date() > fadeDeadline {
+            if !isPlaying, engine.timeControlStatus != .paused {
+                engine.pause()
+                engine.volume = 1
+            } else if isPlaying, engine.volume < 0.99 {
+                engine.volume = 1
+            }
+        }
+
+        // Lyrics need this cadence to stay in sync; the cursor itself
+        // only publishes when the line actually changes.
+        updateLyricsCursor(at: seconds)
+
+        // The scrubber does not. Publishing the position every tick
+        // re-renders it — and SwiftUI rebuilds the display list for the
+        // whole tree each time — to move the thumb a fraction of a
+        // pixel. Half a second is still smoother than the eye needs.
+        if abs(seconds - progress) > 0.45 {
+            progress = seconds
+            NowPlayingManager.shared.updateElapsed(
+                seconds,
+                rate: isPlaying ? Double(playbackRate) : 0
+            )
+        }
+    }
+
+#if os(iOS)
+    /// mpv could not load the current file (bad URL, dead source). Treat it
+    /// like a resolve failure rather than leaving the UI stuck on buffering.
+    private func handleEngineLoadError(loadID: Int) {
+        guard loadID == currentEngineLoadID, let track = currentTrack else { return }
+        isPlaying = false
+        ToastCenter.shared.show("《\(track.name)》播放失败：音频无法加载")
+    }
+#endif
 
     /// Set while the user drags the seek bar so the time observer doesn't fight the thumb.
     var isScrubbing = false
@@ -758,7 +806,11 @@ final class PlayerService: ObservableObject {
         }
 
         if isPlaying { return true }
+#if os(iOS)
+        if !engine.hasItem {
+#else
         if engine.currentItem == nil {
+#endif
             // Restored session: re-resolve the source.
             startPlaying(track, indexUnchanged: true, preserveTrackQualityOverride: true)
             return true
@@ -828,7 +880,11 @@ final class PlayerService: ObservableObject {
         }
         if isPlaying {
             pauseWithFade()
+#if os(iOS)
+        } else if !engine.hasItem {
+#else
         } else if engine.currentItem == nil {
+#endif
             // Restored session: re-resolve the source.
             startPlaying(track, indexUnchanged: true, preserveTrackQualityOverride: true)
             return
@@ -978,6 +1034,25 @@ final class PlayerService: ObservableObject {
         guard !seekInFlight, let target = queuedSeekTarget else { return }
         queuedSeekTarget = nil
         seekInFlight = true
+#if os(iOS)
+        // mpv seeks exactly on the demuxed stream — including streamed FLAC,
+        // which is the whole point of the engine swap. No tolerance dance and
+        // no estimated byte offset for the lyrics to drift from.
+        engine.seek(to: target) { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.seekInFlight = false
+                if self.queuedSeekTarget == nil {
+                    self.updateLyricsCursor(at: self.livePlaybackTime)
+                    let completions = self.queuedSeekCompletions
+                    self.queuedSeekCompletions = []
+                    completions.forEach { $0() }
+                    self.restoreAudioAfterSeek()
+                }
+                self.drainSeek()
+            }
+        }
+#else
         let isLocalFile = (engine.currentItem?.asset as? AVURLAsset)?.url.isFileURL ?? false
         // Exact seeks only for local files; streamed ones accept a small tolerance (exact seeks need a
         // full index and can stall for seconds).
@@ -998,6 +1073,7 @@ final class PlayerService: ObservableObject {
                 self.drainSeek()
             }
         }
+#endif
     }
 
     /// A seek must never leave the player silent or paused behind the UI's back.
@@ -1198,7 +1274,11 @@ final class PlayerService: ObservableObject {
             progress = duration
             updateLyricsCursor(at: duration)
             pause()
+#if os(iOS)
+            engine.stop()
+#else
             engine.replaceCurrentItem(with: nil)
+#endif
             return
         }
         if repeatMode == .one, !isFMMode {
@@ -1233,11 +1313,15 @@ final class PlayerService: ObservableObject {
         // URL/lyric resolution. Otherwise a fast next/previous tap leaves the
         // old AVPlayerItem audible until the new source responds.
         engine.pause()
+#if os(iOS)
+        engine.stop()
+#else
         engine.replaceCurrentItem(with: nil)
         if let old = endObserver {
             NotificationCenter.default.removeObserver(old)
             endObserver = nil
         }
+#endif
         scrobbleIfNeeded(completed: false)
         currentTrack = track
         progress = resumeAt ?? 0
@@ -1533,38 +1617,7 @@ final class PlayerService: ObservableObject {
         }
 #endif
 
-        // Resolve the asset's audio track before the item goes live: an audio mix
-        // attached after playback starts is silently ignored, so the spectrum tap
-        // has to be spliced in here or not at all. Sources that refuse byte-range
-        // requests never resolve a track — those play untapped and the UI falls
-        // back to its decorative animation.
-        let asset: AVURLAsset
-        if (track.source ?? "").lowercased() == "bili" {
-            let biliUserAgent = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
-#if os(iOS)
-            // Listen mode plays the DASH audio as audio-only HLS (like the video player does): a raw .m4s URL
-            // handed to AVPlayer often never loads (time stays at 0:00), and gives no real duration or seeking.
-            if let biliAudioDash {
-                asset = BiliHLSLoader.audioAsset(for: biliAudioDash, userAgent: biliUserAgent)
-            } else {
-                asset = AVURLAsset(url: url, options: ["AVURLAssetHTTPHeaderFieldsKey": [
-                    "Referer": "https://www.bilibili.com/", "User-Agent": biliUserAgent]])
-            }
-#else
-            asset = AVURLAsset(url: url, options: ["AVURLAssetHTTPHeaderFieldsKey": [
-                "Referer": "https://www.bilibili.com/", "User-Agent": biliUserAgent]])
-#endif
-        } else {
-            // Precise timing only for MP3 (VBR seeks otherwise land on an estimated byte offset and the
-            // lyrics drift); on other remote formats it makes AVPlayer scan the stream first, which froze
-            // loading and fast scrubbing.
-            if url.pathExtension.lowercased() == "mp3" {
-                asset = AVURLAsset(url: url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
-            } else {
-                asset = AVURLAsset(url: url)
-            }
-        }
-        // Start streaming immediately: AVPlayer buffers while it plays. The audio track is
+        // Start streaming immediately: the player buffers while it plays. The audio track is
         // probed in the background afterwards (spectrum tap + verified quality) instead of
         // delaying the first sound.
         guard generation == resolveGeneration else { return }
@@ -1573,49 +1626,11 @@ final class PlayerService: ObservableObject {
         servedQualityMeasured = false
         servedQuality = verifiedServedQuality(
             providerQuality: servedByLXQuality,
-            audioTrack: nil
+            facts: nil
         )
         servedQualityTrackKey = track.playbackKey
         NowPlayingManager.shared.updateResolvedQuality(servedQuality, for: track)
 #endif
-
-        let item = AVPlayerItem(asset: asset)
-        item.preferredForwardBufferDuration = 0
-        AudioSpectrum.shared.markUntappable()
-
-        if let old = endObserver {
-            NotificationCenter.default.removeObserver(old)
-        }
-        endObserver = NotificationCenter.default.addObserver(
-            forName: AVPlayerItem.didPlayToEndTimeNotification, object: item, queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor in
-                self?.handleItemEnded()
-            }
-        }
-        // A pause fade still running from the previous track must not leave the gain low.
-        fadeTask?.cancel()
-        engine.volume = 1
-        engine.replaceCurrentItem(with: item)
-        let seekPosition = pendingSeek
-        pendingSeek = nil
-        if let seekPosition, seekPosition > 0 {
-            // Resuming at a position after a quality switch: an exact seek on a freshly attached stream waits for
-            // that byte range before anything plays, and starting only after it finished left playback hanging
-            // until the user nudged it. Seek loosely and start right away; AVPlayer applies the seek as data arrives.
-            engine.automaticallyWaitsToMinimizeStalling = false
-            engine.seek(to: CMTime(seconds: seekPosition, preferredTimescale: 600), completionHandler: { _ in })
-            engine.playImmediately(atRate: playbackRate)
-        } else {
-            // Pure online streaming: start as soon as the first data arrives instead of
-            // waiting for AVPlayer to buffer ahead; nothing is written to disk.
-            engine.automaticallyWaitsToMinimizeStalling = false
-            fadeTask?.cancel()
-            if fadeEnabled { engine.volume = 0 }
-            engine.playImmediately(atRate: playbackRate)
-            fadeVolume(to: 1, duration: 0.6)
-        }
-        isPlaying = true
 
         let providerQualitySnapshot = servedByLXQuality
         let sourceLabelSnapshot = servedBySourceLabel
@@ -1623,16 +1638,63 @@ final class PlayerService: ObservableObject {
         let resolveSeconds = Date().timeIntervalSince(resolveStartedAt)
         let urlHost = url.host ?? "-"
         let urlExtension = url.pathExtension.isEmpty ? "-" : url.pathExtension.lowercased()
-        Task { [weak self, weak item] in
-            guard let self else { return }
-            let probed = await self.loadAudioTrack(from: asset, timeout: 6)
-            guard generation == self.resolveGeneration, let item, self.engine.currentItem === item else { return }
+
 #if os(iOS)
+        // mpv plays the URL itself: no AVAsset, no player item. Bilibili listen
+        // mode hands mpv the raw DASH audio URL — mpv demuxes fragmented MP4
+        // natively, which is what the HLS shim below was doing for AVPlayer.
+        AudioSpectrum.shared.markUntappable()
+        // A pause fade still running from the previous track must not leave the gain low.
+        fadeTask?.cancel()
+        engine.volume = 1
+        let loadHeaders: [String: String]
+        let loadURL: URL
+        if (track.source ?? "").lowercased() == "bili", let dash = biliAudioDash, let first = dash.urls.first {
+            loadHeaders = [
+                "Referer": "https://www.bilibili.com/",
+                "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1",
+            ]
+            loadURL = first
+        } else {
+            loadHeaders = [:]
+            loadURL = url
+        }
+        currentEngineLoadID = engine.load(url: loadURL, headers: loadHeaders)
+        let seekPosition = pendingSeek
+        pendingSeek = nil
+        if let seekPosition, seekPosition > 0 {
+            // Resuming at a position after a quality switch: seek, then start
+            // right away — mpv applies the seek as data arrives.
+            engine.seek(to: seekPosition)
+            engine.playImmediately(atRate: playbackRate)
+        } else {
+            // Pure online streaming: start as soon as the first data arrives instead of
+            // waiting to buffer ahead; nothing is written to disk.
+            fadeTask?.cancel()
+            if fadeEnabled { engine.volume = 0 }
+            engine.playImmediately(atRate: playbackRate)
+            fadeVolume(to: 1, duration: 0.6)
+        }
+        isPlaying = true
+
+        // Quality verification, preview detection and lyric realignment run in the
+        // background: mpv reports the audio parameters of the demuxed stream, so
+        // no AVAssetTrack probe is needed.
+        Task { [weak self] in
+            guard let self else { return }
+            let loadID = currentEngineLoadID
+            let audioParams = await engine.waitForAudioParams(timeout: 6)
+            guard generation == resolveGeneration, loadID == currentEngineLoadID else { return }
             // The label comes from the stream itself: codec, sample rate, channel count and data rate of
-            // the track AVFoundation decodes. A tier the source claims is only shown when those facts
-            // support it; when the track cannot be read at all the source's own label stays (unverified).
-            let measured = await Self.measuredQuality(claimed: providerQualitySnapshot, track: probed)
-            // AVFoundation often cannot read a streamed FLAC in time: then read the file header itself.
+            // the audio mpv decodes. A tier the source claims is only shown when those facts
+            // support it; when the parameters cannot be read at all the source's own label stays (unverified).
+            let facts: StreamFacts? = audioParams.map {
+                StreamFacts(format: $0.formatID, sampleRate: $0.sampleRate,
+                            channels: $0.channelCount, bits: $0.bitsPerSample,
+                            bitrate: $0.bitrate)
+            }
+            let measured = Self.measuredQuality(claimed: providerQualitySnapshot, facts: facts)
+            // mpv often cannot read a streamed FLAC's parameters in time: then read the file header itself.
             let fileTier: String? = measured == nil
                 ? await RemoteAudioInspector.measuredQuality(of: url, duration: track.duration) : nil
             // When the file cannot be measured and the source gave no label, the file name still says a lot (QQ
@@ -1640,15 +1702,11 @@ final class PlayerService: ObservableObject {
             let providerUnknown = providerQualitySnapshot == nil || AudioQuality.isUnknownResolvedQuality(providerQualitySnapshot ?? "")
             let urlTier = providerUnknown ? Self.tierFromURL(url) : nil
             let shown = measured ?? fileTier ?? urlTier ?? providerQualitySnapshot
-            guard generation == self.resolveGeneration, self.engine.currentItem === item else { return }
+            guard generation == resolveGeneration, loadID == currentEngineLoadID else { return }
             self.servedQualityMeasured = (measured != nil || fileTier != nil)
             self.servedQuality = shown
             self.servedQualityTrackKey = track.playbackKey
             // One log entry per played song: what was asked, what the source said, what the file really is.
-            let facts: StreamFacts? = await {
-                guard let probed else { return nil }
-                return await Self.streamFacts(of: probed)
-            }()
             func fourCC(_ value: UInt32) -> String {
                 let bytes = [24, 16, 8, 0].map { UInt8((value >> UInt32($0)) & 0xFF) }
                 let text = String(bytes: bytes, encoding: .ascii) ?? ""
@@ -1666,7 +1724,7 @@ final class PlayerService: ObservableObject {
             }()
             // A played file that is longer / shorter than the catalogue entry is another version of the song:
             // lyrics written for the original then run early or late. Say so in the log.
-            let audioSeconds = (try? await asset.load(.duration))?.seconds ?? 0
+            let audioSeconds = engine.duration
             let audioLengthLine: String = {
                 guard audioSeconds.isFinite, audioSeconds > 0 else { return "时长：音频未读到" }
                 let catalogue = track.duration
@@ -1721,7 +1779,72 @@ final class PlayerService: ObservableObject {
                 ToastCenter.shared.show("这首歌没有「\(wanted.displayName)」音源（需歌曲本身提供且账号有对应会员），已按 \(served) 播放")
             }
             NowPlayingManager.shared.updateResolvedQuality(self.servedQuality, for: track)
-#endif
+        }
+#else
+        // Resolve the asset's audio track before the item goes live: an audio mix
+        // attached after playback starts is silently ignored, so the spectrum tap
+        // has to be spliced in here or not at all. Sources that refuse byte-range
+        // requests never resolve a track — those play untapped and the UI falls
+        // back to its decorative animation.
+        let asset: AVURLAsset
+        if (track.source ?? "").lowercased() == "bili" {
+            let biliUserAgent = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
+            asset = AVURLAsset(url: url, options: ["AVURLAssetHTTPHeaderFieldsKey": [
+                "Referer": "https://www.bilibili.com/", "User-Agent": biliUserAgent]])
+        } else {
+            // Precise timing only for MP3 (VBR seeks otherwise land on an estimated byte offset and the
+            // lyrics drift); on other remote formats it makes AVPlayer scan the stream first, which froze
+            // loading and fast scrubbing.
+            if url.pathExtension.lowercased() == "mp3" {
+                asset = AVURLAsset(url: url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
+            } else {
+                asset = AVURLAsset(url: url)
+            }
+        }
+
+        let item = AVPlayerItem(asset: asset)
+        item.preferredForwardBufferDuration = 0
+        AudioSpectrum.shared.markUntappable()
+
+        if let old = endObserver {
+            NotificationCenter.default.removeObserver(old)
+        }
+        endObserver = NotificationCenter.default.addObserver(
+            forName: AVPlayerItem.didPlayToEndTimeNotification, object: item, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.handleItemEnded()
+            }
+        }
+        // A pause fade still running from the previous track must not leave the gain low.
+        fadeTask?.cancel()
+        engine.volume = 1
+        engine.replaceCurrentItem(with: item)
+        let seekPosition = pendingSeek
+        pendingSeek = nil
+        if let seekPosition, seekPosition > 0 {
+            // Resuming at a position after a quality switch: an exact seek on a freshly attached stream waits for
+            // that byte range before anything plays, and starting only after it finished left playback hanging
+            // until the user nudged it. Seek loosely and start right away; AVPlayer applies the seek as data arrives.
+            engine.automaticallyWaitsToMinimizeStalling = false
+            engine.seek(to: CMTime(seconds: seekPosition, preferredTimescale: 600), completionHandler: { _ in })
+            engine.playImmediately(atRate: playbackRate)
+        } else {
+            // Pure online streaming: start as soon as the first data arrives instead of
+            // waiting for AVPlayer to buffer ahead; nothing is written to disk.
+            engine.automaticallyWaitsToMinimizeStalling = false
+            fadeTask?.cancel()
+            if fadeEnabled { engine.volume = 0 }
+            engine.playImmediately(atRate: playbackRate)
+            fadeVolume(to: 1, duration: 0.6)
+        }
+        isPlaying = true
+
+        // Probed on a background task so the first sound is not delayed.
+        Task { [weak self, weak item] in
+            guard let self else { return }
+            let probed = await self.loadAudioTrack(from: asset, timeout: 6)
+            guard generation == self.resolveGeneration, let item, self.engine.currentItem === item else { return }
             // The spectrum tap is decoration: attach it only to plain stereo lossy streams. On lossless /
             // hi-res / multichannel audio a tap can leave playback silent.
             if let probed, await Self.spectrumTapIsSafe(for: probed),
@@ -1729,6 +1852,7 @@ final class PlayerService: ObservableObject {
                 item.audioMix = mix
             }
         }
+#endif
 
         if !startScrobbled {
             startScrobbled = true
@@ -2075,6 +2199,7 @@ final class PlayerService: ObservableObject {
 
     /// Resolves the asset's audio track, giving up after `timeout` so a slow or
     /// uncooperative source delays playback no longer than it would today.
+#if !os(iOS)
     private func loadAudioTrack(from asset: AVURLAsset, timeout: TimeInterval) async -> AVAssetTrack? {
         await withTaskGroup(of: AVAssetTrack?.self) { group in
             group.addTask {
@@ -2089,14 +2214,15 @@ final class PlayerService: ObservableObject {
             return first
         }
     }
+#endif
 
-    /// Returns the quality of the bytes that AVFoundation is actually about
+    /// Returns the quality of the bytes the engine is actually about
     /// to play.  Provider `type` fields are useful fallbacks, but they are
-    /// frequently copied from a capability list; the track's estimated data
+    /// frequently copied from a capability list; the stream's data
     /// rate is the safer source for the label shown beside the scrubber.
     private func verifiedServedQuality(
         providerQuality: String?,
-        audioTrack: AVAssetTrack?
+        facts: StreamFacts?
     ) -> String? {
         let normalizedProvider = providerQuality?.lowercased()
             .replacingOccurrences(of: " ", with: "")
@@ -2108,13 +2234,13 @@ final class PlayerService: ObservableObject {
         ].contains(normalizedProvider ?? "")
 
         // A semantic tier such as Atmos or Master is not safe to display
-        // until the actual audio track has been inspected.  If a source does
-        // not expose track metadata, show "检测中" rather than repeating a
+        // until the actual stream has been inspected.  If a source does
+        // not expose stream metadata, show "检测中" rather than repeating a
         // capability label that may not belong to this URL.
-        guard let audioTrack else {
+        guard let facts else {
             return requiresTechnicalVerification ? nil : providerQuality
         }
-        let rate = audioTrack.estimatedDataRate
+        let rate = facts.bitrate
         guard rate.isFinite, rate > 0 else {
             return requiresTechnicalVerification ? nil : providerQuality
         }
@@ -2144,6 +2270,7 @@ final class PlayerService: ObservableObject {
         let bitrate: Double
     }
 
+#if !os(iOS)
     private static func streamFacts(of track: AVAssetTrack) async -> StreamFacts? {
         guard let descriptions = try? await track.load(.formatDescriptions),
               let description = descriptions.first,
@@ -2160,11 +2287,12 @@ final class PlayerService: ObservableObject {
         let lossless = facts.format == kAudioFormatFLAC || facts.format == kAudioFormatAppleLossless
         return !lossless && facts.channels <= 2 && facts.sampleRate <= 48_000
     }
+#endif
 
-    /// Quality label derived from the stream's real properties (nil when the track cannot be read).
+    /// Quality label derived from the stream's real properties (nil when the stream cannot be read).
     /// A claimed tier is kept only if the measured stream satisfies it.
-    private static func measuredQuality(claimed: String?, track: AVAssetTrack?) async -> String? {
-        guard let track, let facts = await streamFacts(of: track) else { return nil }
+    private static func measuredQuality(claimed: String?, facts: StreamFacts?) -> String? {
+        guard let facts else { return nil }
         let lossless = facts.format == kAudioFormatFLAC || facts.format == kAudioFormatAppleLossless
         let dolby = facts.format == kAudioFormatEnhancedAC3 || facts.format == kAudioFormatAC3
         let hiRes = lossless && (facts.sampleRate >= 88_200 || facts.bits >= 24 || facts.bitrate >= 1_800_000)
@@ -2450,26 +2578,6 @@ final class PlayerService: ObservableObject {
     /// player item. A normal song's catalogue duration is available locally;
     /// a finite 30-second asset for a multi-minute track is never a valid
     /// high-quality fallback.
-    private func isLikelyPreviewURL(_ url: URL, expectedDuration: TimeInterval) async -> Bool {
-        guard expectedDuration >= 60 else { return false }
-        let asset = AVURLAsset(url: url)
-        let loadedDuration: TimeInterval? = await withTaskGroup(of: TimeInterval?.self) { group in
-            group.addTask {
-                guard let value = try? await asset.load(.duration) else { return nil }
-                let seconds = value.seconds
-                return seconds.isFinite && seconds > 0 ? seconds : nil
-            }
-            group.addTask {
-                try? await Task.sleep(for: .seconds(4))
-                return nil
-            }
-            let first = await group.next() ?? nil
-            group.cancelAll()
-            return first
-        }
-        guard let loadedDuration else { return false }
-        return loadedDuration <= 35 || loadedDuration < expectedDuration * 0.6
-    }
 
     private func syncListeningStart(track: Track, sourceID: Int) {
         // A cookie can survive a server-side logout or an incomplete bootstrap.
