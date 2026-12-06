@@ -879,13 +879,14 @@ final class PlayerService: ObservableObject {
             _ = resumeLastPlayback()
             return
         }
+#if os(iOS)
+        let needsResolve = !engine.hasItem
+#else
+        let needsResolve = engine.currentItem == nil
+#endif
         if isPlaying {
             pauseWithFade()
-#if os(iOS)
-        } else if !engine.hasItem {
-#else
-        } else if engine.currentItem == nil {
-#endif
+        } else if needsResolve {
             // Restored session: re-resolve the source.
             startPlaying(track, indexUnchanged: true, preserveTrackQualityOverride: true)
             return
