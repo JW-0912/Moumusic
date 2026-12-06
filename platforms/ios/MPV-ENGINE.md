@@ -38,3 +38,7 @@ drift. mpv demuxes the stream itself and seeks exactly (`seek … absolute+exact
   `duration` instead of an `AVAssetTrack`.
 - Nothing else changed: queue, lyrics, LX sources, Now Playing and the
   bundle ID are untouched.
+
+## CI trigger note
+
+- 2026-12-07: Actions enabled on the fork; this no-op line retriggers the iOS build workflow.
