@@ -12,9 +12,10 @@ let package = Package(
     dependencies: [
         .package(url: "https://github.com/sparkle-project/Sparkle", from: "2.9.5"),
         // mpv (libmpv) audio engine on iOS, prebuilt XCFrameworks (LGPL).
-        // Pinned to 1.0.0; `from:` lets SPM take a newer 1.x if one appears
-        // (prereleases such as 1.1.0-n9.0.2 are never auto-selected).
-        .package(url: "https://github.com/mpvkit/MPVKit.git", from: "1.0.0"),
+        // Vendored locally at Vendor/MPVKit (trimmed copy of mpvkit/MPVKit
+        // 1.0.0): upstream wraps the libraries in dummy C targets whose
+        // relocatable `.o` products break Xcode 26's build — see Vendor/MPVKit.
+        .package(path: "Vendor/MPVKit"),
     ],
     targets: [
         .target(
@@ -28,6 +29,26 @@ let package = Package(
             resources: [.copy("LXUserAPIPreload.js"), .process("BrandIcons")],
             swiftSettings: [
                 .swiftLanguageMode(.v5),
+            ],
+            linkerSettings: [
+                // System frameworks/libs the MPVKit XCFrameworks need at link time.
+                // Upstream MPVKit linked these from its _FFmpeg/_MPVKit targets;
+                // the vendored package has no C targets, so KumoneCore links them.
+                .linkedFramework("AVFoundation", .when(platforms: [.iOS])),
+                .linkedFramework("CoreAudio", .when(platforms: [.iOS])),
+                .linkedFramework("AudioToolbox", .when(platforms: [.iOS])),
+                .linkedFramework("CoreVideo", .when(platforms: [.iOS])),
+                .linkedFramework("CoreFoundation", .when(platforms: [.iOS])),
+                .linkedFramework("CoreMedia", .when(platforms: [.iOS])),
+                .linkedFramework("Metal", .when(platforms: [.iOS])),
+                .linkedFramework("VideoToolbox", .when(platforms: [.iOS])),
+                .linkedLibrary("bz2", .when(platforms: [.iOS])),
+                .linkedLibrary("iconv", .when(platforms: [.iOS])),
+                .linkedLibrary("expat", .when(platforms: [.iOS])),
+                .linkedLibrary("resolv", .when(platforms: [.iOS])),
+                .linkedLibrary("xml2", .when(platforms: [.iOS])),
+                .linkedLibrary("z", .when(platforms: [.iOS])),
+                .linkedLibrary("c++", .when(platforms: [.iOS])),
             ]
         ),
         .testTarget(

@@ -26,8 +26,16 @@ drift. mpv demuxes the stream itself and seeks exactly (`seek … absolute+exact
   `mpvAudioFilters()` renders the user's EQ as mpv `af` filters (native
   `equalizer` per band + `volume` preamp), re-applied live on any change.
 - `Package.swift` — MPVKit (prebuilt libmpv XCFrameworks, LGPL) as an
-  iOS-only dependency, pinned to 1.0.0. `Package.resolved` is left for SPM
-  to update on the next build.
+  iOS-only dependency, vendored locally at `Vendor/MPVKit` (see below).
+  `Package.resolved` is left for SPM to update on the next build.
+- `Vendor/MPVKit/Package.swift` — trimmed local copy of mpvkit/MPVKit
+  1.0.0: same 28 prebuilt XCFrameworks, but NO dummy C targets. Upstream
+  wraps the libraries in `_MPVKit`/`_FFmpeg` targets that are just an empty
+  `dummy.c`; Xcode 26's Swift Build runs a `RegisterExecutionPolicyException`
+  task on the relocatable `.o` those targets produce, and that task throws,
+  failing the build (swift-build PR #1254 fixes it only in newer toolchains).
+  The system frameworks/libs upstream linked from those targets are now
+  linked by `KumoneCore` (`Package.swift` linkerSettings) instead.
 
 ## Behaviour notes
 
